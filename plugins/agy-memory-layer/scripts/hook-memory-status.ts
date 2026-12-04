@@ -12,6 +12,7 @@
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { isDirectCliInvocation } from './cli-entrypoint.ts'
+import { readHookStdin, resolveHookWorkspacePath, writeHookOutputAndExit } from './hook-io.ts'
 import { getMemoryRepositoryStatus } from './memory-repository.ts'
 import { recordAssistantStep } from './reflection-policy.ts'
 import { resolveProjectSlug } from './workspace-identity.ts'
@@ -22,9 +23,14 @@ export type StopOutput = {
 
 export type StopPayload = {
   workspacePaths?: string[]
+  workspace_paths?: string[]
+  workspaceRoots?: string[]
+  workspace_roots?: string[]
   cwd?: string
   conversationId?: string
+  conversation_id?: string
   terminationReason?: string
+  termination_reason?: string
 }
 
 export function runStopHook(
@@ -46,22 +52,19 @@ export function runStopHook(
       const parsed: unknown = JSON.parse(inputJson)
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
         const payload = parsed as StopPayload
+        const terminationReason = payload.terminationReason ?? payload.termination_reason
+        const conversationId = payload.conversationId ?? payload.conversation_id
         const isNormalTurnEnd =
-          payload.terminationReason === undefined ||
-          payload.terminationReason === '' ||
-          payload.terminationReason === 'NO_TOOL_CALL'
-        const workspace =
-          (Array.isArray(payload.workspacePaths) &&
-            typeof payload.workspacePaths[0] === 'string' &&
-            payload.workspacePaths[0]) ||
-          (typeof payload.cwd === 'string' && payload.cwd) ||
-          ''
+          terminationReason === undefined ||
+          terminationReason === '' ||
+          terminationReason === 'NO_TOOL_CALL'
+        const workspace = resolveHookWorkspacePath(payload) ?? ''
         if (isNormalTurnEnd && workspace) {
           const projectSlug = resolveProjectSlug(workspace, memoryRoot)
           recordAssistantStep(
             memoryRoot,
             projectSlug,
-            typeof payload.conversationId === 'string' ? payload.conversationId : undefined,
+            typeof conversationId === 'string' ? conversationId : undefined,
           )
         }
       }
@@ -74,12 +77,11 @@ export function runStopHook(
 }
 
 if (isDirectCliInvocation(import.meta.url)) {
-  let stdinData = ''
-  process.stdin.setEncoding('utf-8')
-  process.stdin.on('data', (chunk) => {
-    stdinData += chunk
-  })
-  process.stdin.on('end', () => {
-    process.stdout.write(JSON.stringify(runStopHook(undefined, stdinData)))
-  })
+  void readHookStdin()
+    .then((stdinData) => {
+      writeHookOutputAndExit(JSON.stringify(runStopHook(undefined, stdinData)))
+    })
+    .catch(() => {
+      writeHookOutputAndExit(JSON.stringify({ decision: 'stop' }))
+    })
 }

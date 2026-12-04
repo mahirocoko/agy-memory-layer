@@ -4,6 +4,11 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { describe, it } from 'node:test'
+import { HookStdinLimitError } from '../plugins/agy-memory-layer/scripts/hook-io.ts'
+import {
+  formatPreToolUseErrorDecision,
+  runPreToolUseHook,
+} from '../plugins/agy-memory-layer/scripts/hook-pre-tool-use.ts'
 import {
   classifyCommandLine,
   classifyWriteTarget,
@@ -334,5 +339,69 @@ describe('atomic PreToolUse confirmation request gate', () => {
     const output = JSON.parse(result.stdout)
     assert.strictEqual(output.decision, 'force_ask')
     assert.match(output.reason, /Hook error fallback/)
+  })
+
+  it('evaluates >256 KiB PreToolUse payloads without truncation and fails closed on limit errors', () => {
+    const protectedTarget = path.join(os.homedir(), '.gemini', 'memory', 'system', 'persona.md')
+    const oversizedProtectedPayload = JSON.stringify({
+      toolCall: {
+        name: 'write_to_file',
+        args: {
+          CodeContent: 'A'.repeat(300 * 1024),
+          TargetFile: protectedTarget,
+        },
+      },
+      workspacePaths: [ROOT],
+    })
+    const protectedRes = spawnSync(process.execPath, ['--experimental-strip-types', HOOK], {
+      cwd: ROOT,
+      input: oversizedProtectedPayload,
+      encoding: 'utf8',
+    })
+    assert.strictEqual(protectedRes.status, 0, protectedRes.stderr)
+    assert.strictEqual(JSON.parse(protectedRes.stdout).decision, 'deny')
+
+    const oversizedSafePayload = JSON.stringify({
+      toolCall: {
+        name: 'write_to_file',
+        args: {
+          CodeContent: 'B'.repeat(300 * 1024),
+          TargetFile: path.join(ROOT, 'README.md'),
+        },
+      },
+      workspacePaths: [ROOT],
+    })
+    const safeRes = spawnSync(process.execPath, ['--experimental-strip-types', HOOK], {
+      cwd: ROOT,
+      input: oversizedSafePayload,
+      encoding: 'utf8',
+    })
+    assert.strictEqual(safeRes.status, 0, safeRes.stderr)
+    assert.strictEqual(JSON.parse(safeRes.stdout).decision, 'ask')
+
+    assert.strictEqual(
+      formatPreToolUseErrorDecision(new HookStdinLimitError(1024)).decision,
+      'deny',
+    )
+    assert.strictEqual(
+      formatPreToolUseErrorDecision(new SyntaxError('Unexpected end of JSON')).decision,
+      'force_ask',
+    )
+
+    assert.strictEqual(
+      runPreToolUseHook({
+        toolCall: { name: 'run_command', args: { CommandLine: 'git commit -m x' } },
+        workspacePaths: [os.homedir()],
+        cwd: ROOT,
+      }).decision,
+      'force_ask',
+    )
+    assert.strictEqual(
+      runPreToolUseHook({
+        toolCall: { name: 'run_command', args: { CommandLine: 'git commit -m x' } },
+        workspacePaths: [ROOT, os.tmpdir()],
+      }).decision,
+      'deny',
+    )
   })
 })

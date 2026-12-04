@@ -49,6 +49,7 @@ learn-letta-code/
 │   ├── releases/v1.24.0.md                  # Optional shared communication adapter release
 │   ├── releases/v1.25.0.md                  # Tiered v2 MemFS, MCP server & offline Palace release
 │   ├── releases/v1.25.1.md                  # Complete v1.25 documentation, migration & MCP alignment release
+│   ├── releases/v1.26.0.md                  # Runtime hardening across hooks, stdio MCP, doctor & ACP installers
 │   ├── development-commands.md              # CLI and daemon commands
 │   ├── file-organization.md                 # Directory structure and module roles
 │   ├── best-practices.md                    # Engineering principles and memory hygiene
@@ -107,6 +108,7 @@ learn-letta-code/
 │   │   └── update/SKILL.md
 │   │
 │   └── scripts/                             # Runtime scripts and executables
+│       ├── hook-io.ts                       # Shared bounded stdin/exit I/O, workspace fallback & rule-cap audit
 │       ├── hook-inject-memory.sh            # Strict PreInvocation wrapper
 │       ├── hook-inject-memory.ts            # Committed-HEAD projection owner
 │       ├── hook-pre-tool-use.sh             # Strict PreToolUse wrapper

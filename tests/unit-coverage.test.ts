@@ -1,9 +1,10 @@
 import * as assert from 'node:assert'
-import { execFileSync, spawnSync } from 'node:child_process'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import { PassThrough } from 'node:stream'
 import { describe, it } from 'node:test'
 import type {
   CrossProjectDreamReport,
@@ -20,6 +21,8 @@ const { initProjectMemory, scanCodebase } = await import(
   path.join(SCRIPTS_DIR, 'init-project-memory.ts')
 )
 const { searchMemory } = await import(path.join(SCRIPTS_DIR, 'memory-search.ts'))
+const { HookStdinLimitError, auditRuleFiles, readHookStdin, resolveHookWorkspacePath } =
+  await import(path.join(SCRIPTS_DIR, 'hook-io.ts'))
 const { runCli } = await import(path.join(ROOT_DIR, 'tools', 'memory-backup.ts'))
 const { inspectMemoryHealth } = await import(path.join(ROOT_DIR, 'tools', 'memory-health.ts'))
 const { PERSONA_PRESETS, getActivePersona, switchPersona } = await import(
@@ -1279,8 +1282,9 @@ describe('Unit Coverage Extensions', () => {
     const pluginsDir = path.join(lifecycleHome, '.gemini', 'antigravity-cli', 'plugins')
     const targetLink = path.join(pluginsDir, 'agy-memory-layer')
     const memoryRoot = path.join(lifecycleHome, '.gemini', 'memory')
+    const { GEMINI_HOME: _dropGeminiHome, ...cleanEnv } = process.env
     const env = {
-      ...process.env,
+      ...cleanEnv,
       HOME: lifecycleHome,
       USERPROFILE: lifecycleHome,
       PATH: `${path.dirname(process.execPath)}:/usr/bin:/bin`,
@@ -2466,8 +2470,8 @@ describe('Unit Coverage Extensions', () => {
     const biomeJson = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'biome.json'), 'utf8'))
 
     // 1. Development candidate intent and mirror equality
-    assert.strictEqual(packageJson.version, '1.25.1')
-    assert.strictEqual(pluginJson.version, '1.25.1')
+    assert.strictEqual(packageJson.version, '1.26.0')
+    assert.strictEqual(pluginJson.version, '1.26.0')
     assert.strictEqual(packageJson.version, pluginJson.version)
     const exactEvidenceOverride = biomeJson.overrides.find(
       (override: { includes?: string[]; formatter?: { enabled?: boolean } }) =>
@@ -2490,7 +2494,7 @@ describe('Unit Coverage Extensions', () => {
 
     // 2. CONTRACT.md runtime/release-state contract and PreInvocation runtime wording
     const contractDoc = fs.readFileSync(path.join(ROOT_DIR, 'CONTRACT.md'), 'utf8')
-    assert.strictEqual(contractDoc.includes('**Package version:** `1.25.1`'), true)
+    assert.strictEqual(contractDoc.includes('**Package version:** `1.26.0`'), true)
     assert.strictEqual(
       contractDoc.includes(`**Release version:** \`v${packageJson.version}\``),
       true,
@@ -2547,7 +2551,7 @@ describe('Unit Coverage Extensions', () => {
     assert.strictEqual(readmeDoc.includes('better continuity and fewer unsupported claims'), true)
     assert.strictEqual(readmeDoc.includes("does not improve Gemini's base"), true)
     assert.strictEqual(readmeDoc.includes('`Stop` never auto-commits'), true)
-    assert.strictEqual(readmeDoc.includes('326/326 Node tests'), true)
+    assert.strictEqual(readmeDoc.includes('333/333 Node tests'), true)
     assert.strictEqual(readmeDoc.includes('11/11 generated integration scenarios'), true)
     assert.strictEqual(readmeDoc.includes('release-preparation coverage snapshot'), true)
     assert.strictEqual(readmeDoc.includes(`./docs/releases/v${packageJson.version}.md`), true)
@@ -2964,6 +2968,7 @@ describe('Unit Coverage Extensions', () => {
       assert.strictEqual(developmentCommandsDoc.includes(filename), true, filename)
     }
     assert.strictEqual(fileOrganizationDoc.includes(`releases/v${packageJson.version}.md`), true)
+    assert.strictEqual(fileOrganizationDoc.includes('hook-io.ts'), true)
     assert.strictEqual(
       contractDoc.includes('- 20 skills, including') &&
         contractDoc.includes('agent_memory_commit') &&
@@ -3191,5 +3196,351 @@ describe('Unit Coverage Extensions', () => {
       },
     })
     assert.strictEqual(multiResult.decision, 'deny')
+  })
+
+  it('readHookStdin completes early on open PassThrough stream, respects maxBytes/timeoutMs, and resolves mixed workspace keys', async () => {
+    const openStream = new PassThrough()
+    const readPromise = readHookStdin({ stream: openStream, timeoutMs: 2000 })
+    openStream.write('{"workspace_paths":["/tmp/demo-ws"]}')
+    const earlyData = await readPromise
+    assert.strictEqual(earlyData, '{"workspace_paths":["/tmp/demo-ws"]}')
+
+    const cappedStream = new PassThrough()
+    const cappedPromise = readHookStdin({ stream: cappedStream, maxBytes: 12, timeoutMs: 2000 })
+    cappedStream.write('{"toolCall":{"name":"read_file"}}')
+    assert.strictEqual((await cappedPromise).length, 12)
+
+    const limitStream = new PassThrough()
+    const limitPromise = readHookStdin({
+      stream: limitStream,
+      maxBytes: 12,
+      rejectOnLimit: true,
+      timeoutMs: 2000,
+    })
+    limitStream.write('{"toolCall":{"name":"read_file"}}')
+    await assert.rejects(() => limitPromise, HookStdinLimitError)
+
+    const timeoutStream = new PassThrough()
+    const timedPromise = readHookStdin({ stream: timeoutStream, timeoutMs: 40 })
+    timeoutStream.write('{"partial":')
+    assert.strictEqual(await timedPromise, '{"partial":')
+
+    const homeDir = os.homedir()
+    assert.strictEqual(
+      resolveHookWorkspacePath(
+        {
+          workspace_paths: [homeDir, PLUGIN_DIR],
+          workspaceRoots: ['/tmp/real-workspace'],
+          cwd: PLUGIN_DIR,
+        },
+        { fallbackCwd: homeDir, homeDir, pluginRoot: PLUGIN_DIR },
+      ),
+      '/tmp/real-workspace',
+    )
+    assert.strictEqual(
+      resolveHookWorkspacePath(
+        { workspace_roots: ['~/projects/alpha'] },
+        { homeDir: '/Users/demo' },
+      ),
+      path.join('/Users/demo', 'projects/alpha'),
+    )
+  })
+
+  it('all 3 lifecycle hooks exit fast on open stdin pipes without waiting for EOF', async () => {
+    const runOpenPipeHook = (scriptName: string, payload: Record<string, unknown>) =>
+      new Promise<{ status: number | null; stdout: string; elapsedMs: number }>(
+        (resolve, reject) => {
+          const scriptPath = path.join(SCRIPTS_DIR, scriptName)
+          const start = performance.now()
+          const child = spawn('/bin/bash', [scriptPath], {
+            cwd: ROOT_DIR,
+            env: { ...process.env, AGY_MEMORY_DIR: MEMORY_ROOT },
+            stdio: ['pipe', 'pipe', 'pipe'],
+          })
+          let stdout = ''
+          let stderr = ''
+          const timer = setTimeout(() => {
+            child.kill('SIGKILL')
+            reject(new Error(`${scriptName} stalled on open stdin pipe: ${stderr}`))
+          }, 3000)
+          child.stdout.setEncoding('utf8')
+          child.stderr.setEncoding('utf8')
+          child.stdout.on('data', (chunk: string) => {
+            stdout += chunk
+          })
+          child.stderr.on('data', (chunk: string) => {
+            stderr += chunk
+          })
+          child.on('close', (status) => {
+            clearTimeout(timer)
+            resolve({ status, stdout, elapsedMs: Math.round(performance.now() - start) })
+          })
+          // Write JSON WITHOUT calling child.stdin.end()
+          child.stdin.write(JSON.stringify(payload))
+        },
+      )
+
+    const injectRes = await runOpenPipeHook('hook-inject-memory.sh', {
+      workspacePaths: [ROOT_DIR],
+    })
+    assert.strictEqual(injectRes.status, 0)
+    assert.ok(injectRes.elapsedMs < 2000, `PreInvocation took ${injectRes.elapsedMs}ms`)
+    assert.strictEqual(Array.isArray(JSON.parse(injectRes.stdout).injectSteps), true)
+
+    const guardRes = await runOpenPipeHook('hook-pre-tool-use.sh', {
+      toolCall: { name: 'run_command', args: { CommandLine: 'git status' } },
+      workspace_paths: [ROOT_DIR],
+    })
+    assert.strictEqual(guardRes.status, 0)
+    assert.ok(guardRes.elapsedMs < 2000, `PreToolUse took ${guardRes.elapsedMs}ms`)
+    assert.strictEqual(JSON.parse(guardRes.stdout).decision, 'ask')
+
+    const stopRes = await runOpenPipeHook('hook-memory-status.sh', {
+      decision: 'stop',
+    })
+    assert.strictEqual(stopRes.status, 0)
+    assert.ok(stopRes.elapsedMs < 2000, `Stop took ${stopRes.elapsedMs}ms`)
+    assert.deepStrictEqual(JSON.parse(stopRes.stdout), { decision: 'stop' })
+  })
+
+  it('syncs T3 Code ACP isolated profiles in install/update/uninstall, fails closed on unowned target, honors --no-acp/env, and audits 24 KB rule cap in health', () => {
+    const acpHome = path.join(TEST_TEMP_ROOT, 'acp-lifecycle-home')
+    const externalGeminiHome = path.join(TEST_TEMP_ROOT, 'external-gemini-home-guard')
+    const acpProfileConfig = path.join(
+      acpHome,
+      '.t3',
+      'userdata',
+      'providers',
+      'antigravity',
+      'deadbeef1234',
+      'config',
+    )
+    const acpPluginLink = path.join(acpProfileConfig, 'plugins', 'agy-memory-layer')
+    const { GEMINI_HOME: _dropGeminiHome, ...cleanEnv } = process.env
+    const baseEnv = {
+      ...cleanEnv,
+      HOME: acpHome,
+      USERPROFILE: acpHome,
+      PATH: `${path.dirname(process.execPath)}:/usr/bin:/bin`,
+    }
+
+    fs.rmSync(acpHome, { recursive: true, force: true })
+    fs.rmSync(externalGeminiHome, { recursive: true, force: true })
+    fs.mkdirSync(acpProfileConfig, { recursive: true })
+
+    try {
+      // 1. Fail-closed preflight if unowned path exists in ACP profile before MemFS is touched
+      fs.mkdirSync(acpPluginLink, { recursive: true })
+      fs.writeFileSync(path.join(acpPluginLink, 'foreign.txt'), 'keep')
+      const refusedAcpInstall = spawnSync(
+        '/bin/bash',
+        [path.join(ROOT_DIR, 'plugins', 'agy-memory-layer', 'scripts', 'install.sh')],
+        { cwd: ROOT_DIR, env: baseEnv, encoding: 'utf-8', timeout: 15_000 },
+      )
+      assert.strictEqual(refusedAcpInstall.status, 1)
+      assert.strictEqual(fs.existsSync(path.join(acpHome, '.gemini', 'memory')), false)
+      assert.strictEqual(fs.existsSync(path.join(acpPluginLink, 'foreign.txt')), true)
+
+      // 2. --no-acp and AGY_MEMORY_SKIP_ACP=1 skip ACP profile
+      const skipFlagInstall = spawnSync(
+        '/bin/bash',
+        [path.join(ROOT_DIR, 'plugins', 'agy-memory-layer', 'scripts', 'install.sh'), '--no-acp'],
+        { cwd: ROOT_DIR, env: baseEnv, encoding: 'utf-8', timeout: 15_000 },
+      )
+      assert.strictEqual(skipFlagInstall.status, 0, skipFlagInstall.stderr)
+      assert.strictEqual(fs.existsSync(path.join(acpPluginLink, 'foreign.txt')), true)
+
+      const uninstallSkipEnv = spawnSync(
+        '/bin/bash',
+        [path.join(ROOT_DIR, 'plugins', 'agy-memory-layer', 'scripts', 'uninstall.sh')],
+        {
+          cwd: ROOT_DIR,
+          env: { ...baseEnv, AGY_MEMORY_SKIP_ACP: '1' },
+          encoding: 'utf-8',
+          timeout: 15_000,
+        },
+      )
+      assert.strictEqual(uninstallSkipEnv.status, 0, uninstallSkipEnv.stderr)
+      assert.strictEqual(fs.existsSync(path.join(acpPluginLink, 'foreign.txt')), true)
+
+      // Clean foreign marker and test full plugin install -> update -> uninstall + root install -> uninstall
+      fs.rmSync(acpPluginLink, { recursive: true, force: true })
+
+      const pluginInstall = spawnSync(
+        '/bin/bash',
+        [path.join(ROOT_DIR, 'plugins', 'agy-memory-layer', 'scripts', 'install.sh')],
+        { cwd: ROOT_DIR, env: baseEnv, encoding: 'utf-8', timeout: 15_000 },
+      )
+      assert.strictEqual(pluginInstall.status, 0, pluginInstall.stderr)
+      assert.strictEqual(fs.lstatSync(acpPluginLink).isSymbolicLink(), true)
+      assert.ok(pluginInstall.stdout.includes('MCP server smoke check passed'))
+
+      const pluginUpdate = spawnSync(
+        '/bin/bash',
+        [path.join(ROOT_DIR, 'plugins', 'agy-memory-layer', 'scripts', 'update.sh')],
+        { cwd: ROOT_DIR, env: baseEnv, encoding: 'utf-8', timeout: 15_000 },
+      )
+      assert.strictEqual(pluginUpdate.status, 0, pluginUpdate.stderr)
+      assert.strictEqual(fs.lstatSync(acpPluginLink).isSymbolicLink(), true)
+
+      const pluginUninstall = spawnSync(
+        '/bin/bash',
+        [path.join(ROOT_DIR, 'plugins', 'agy-memory-layer', 'scripts', 'uninstall.sh')],
+        { cwd: ROOT_DIR, env: baseEnv, encoding: 'utf-8', timeout: 15_000 },
+      )
+      assert.strictEqual(pluginUninstall.status, 0, pluginUninstall.stderr)
+      assert.strictEqual(fs.existsSync(acpPluginLink), false)
+
+      const rootInstall = spawnSync('/bin/bash', [path.join(ROOT_DIR, 'install.sh')], {
+        cwd: ROOT_DIR,
+        env: baseEnv,
+        encoding: 'utf-8',
+        timeout: 15_000,
+      })
+      assert.strictEqual(rootInstall.status, 0, rootInstall.stderr)
+      assert.strictEqual(fs.lstatSync(acpPluginLink).isSymbolicLink(), true)
+
+      const rootUninstall = spawnSync(
+        '/bin/bash',
+        [path.join(ROOT_DIR, 'plugins', 'agy-memory-layer', 'scripts', 'uninstall.sh')],
+        { cwd: ROOT_DIR, env: baseEnv, encoding: 'utf-8', timeout: 15_000 },
+      )
+      assert.strictEqual(rootUninstall.status, 0, rootUninstall.stderr)
+      assert.strictEqual(fs.existsSync(acpPluginLink), false)
+
+      // 2b. External GEMINI_HOME outside HOME is ignored; in-HOME GEMINI_HOME is synced and cleaned
+      const externalGeminiPlugin = path.join(
+        externalGeminiHome,
+        'config',
+        'plugins',
+        'agy-memory-layer',
+      )
+      fs.mkdirSync(path.dirname(externalGeminiPlugin), { recursive: true })
+      fs.symlinkSync(path.join(ROOT_DIR, 'plugins', 'agy-memory-layer'), externalGeminiPlugin)
+
+      const extEnv = { ...baseEnv, GEMINI_HOME: externalGeminiHome }
+      const extInstall = spawnSync(
+        '/bin/bash',
+        [path.join(ROOT_DIR, 'plugins', 'agy-memory-layer', 'scripts', 'install.sh')],
+        { cwd: ROOT_DIR, env: extEnv, encoding: 'utf-8', timeout: 15_000 },
+      )
+      assert.strictEqual(extInstall.status, 0, extInstall.stderr)
+      const extUpdate = spawnSync(
+        '/bin/bash',
+        [path.join(ROOT_DIR, 'plugins', 'agy-memory-layer', 'scripts', 'update.sh')],
+        { cwd: ROOT_DIR, env: extEnv, encoding: 'utf-8', timeout: 15_000 },
+      )
+      assert.strictEqual(extUpdate.status, 0, extUpdate.stderr)
+      const extUninstall = spawnSync(
+        '/bin/bash',
+        [path.join(ROOT_DIR, 'plugins', 'agy-memory-layer', 'scripts', 'uninstall.sh')],
+        { cwd: ROOT_DIR, env: extEnv, encoding: 'utf-8', timeout: 15_000 },
+      )
+      assert.strictEqual(extUninstall.status, 0, extUninstall.stderr)
+      assert.strictEqual(fs.lstatSync(externalGeminiPlugin).isSymbolicLink(), true)
+
+      const inHomeGeminiHome = path.join(acpHome, 'custom-gemini-home')
+      const inHomeGeminiPlugin = path.join(
+        inHomeGeminiHome,
+        'config',
+        'plugins',
+        'agy-memory-layer',
+      )
+      fs.mkdirSync(path.join(inHomeGeminiHome, 'config'), { recursive: true })
+      const inHomeEnv = { ...baseEnv, GEMINI_HOME: inHomeGeminiHome }
+      const inHomeInstall = spawnSync(
+        '/bin/bash',
+        [path.join(ROOT_DIR, 'plugins', 'agy-memory-layer', 'scripts', 'install.sh')],
+        { cwd: ROOT_DIR, env: inHomeEnv, encoding: 'utf-8', timeout: 15_000 },
+      )
+      assert.strictEqual(inHomeInstall.status, 0, inHomeInstall.stderr)
+      assert.strictEqual(fs.lstatSync(inHomeGeminiPlugin).isSymbolicLink(), true)
+      const inHomeUninstall = spawnSync(
+        '/bin/bash',
+        [path.join(ROOT_DIR, 'plugins', 'agy-memory-layer', 'scripts', 'uninstall.sh')],
+        { cwd: ROOT_DIR, env: inHomeEnv, encoding: 'utf-8', timeout: 15_000 },
+      )
+      assert.strictEqual(inHomeUninstall.status, 0, inHomeUninstall.stderr)
+      assert.strictEqual(fs.existsSync(inHomeGeminiPlugin), false)
+
+      // 2c. Symlinked ACP profile directory under ~/.t3/userdata/providers/antigravity is ignored safely
+      const escapedAcpTarget = fs.mkdtempSync(path.join(os.tmpdir(), 'acp-symlink-escape-'))
+      const symlinkAcpProfile = path.join(
+        acpHome,
+        '.t3',
+        'userdata',
+        'providers',
+        'antigravity',
+        'symlink-profile',
+      )
+      try {
+        fs.mkdirSync(path.dirname(symlinkAcpProfile), { recursive: true })
+        fs.symlinkSync(escapedAcpTarget, symlinkAcpProfile)
+
+        for (const scriptRel of [
+          ['install.sh'],
+          ['plugins', 'agy-memory-layer', 'scripts', 'install.sh'],
+          ['plugins', 'agy-memory-layer', 'scripts', 'update.sh'],
+        ]) {
+          const res = spawnSync('/bin/bash', [path.join(ROOT_DIR, ...scriptRel)], {
+            cwd: ROOT_DIR,
+            env: baseEnv,
+            encoding: 'utf-8',
+            timeout: 15_000,
+          })
+          assert.strictEqual(res.status, 0, `${scriptRel.join('/')}: ${res.stderr}`)
+          assert.strictEqual(
+            fs.existsSync(path.join(escapedAcpTarget, 'config')),
+            false,
+            `${scriptRel.join('/')} must not write through symlinked ACP profile`,
+          )
+        }
+
+        const escapedPluginSentinel = path.join(
+          escapedAcpTarget,
+          'config',
+          'plugins',
+          'agy-memory-layer',
+        )
+        fs.mkdirSync(path.dirname(escapedPluginSentinel), { recursive: true })
+        fs.symlinkSync(path.join(ROOT_DIR, 'plugins', 'agy-memory-layer'), escapedPluginSentinel)
+
+        const symlinkUninstall = spawnSync(
+          '/bin/bash',
+          [path.join(ROOT_DIR, 'plugins', 'agy-memory-layer', 'scripts', 'uninstall.sh')],
+          { cwd: ROOT_DIR, env: baseEnv, encoding: 'utf-8', timeout: 15_000 },
+        )
+        assert.strictEqual(symlinkUninstall.status, 0, symlinkUninstall.stderr)
+        assert.strictEqual(fs.lstatSync(escapedPluginSentinel).isSymbolicLink(), true)
+      } finally {
+        fs.rmSync(escapedAcpTarget, { recursive: true, force: true })
+      }
+
+      // 3. inspectMemoryHealth exposes pluginRuleBytes and oversized workspace rule files
+      const wsDir = path.join(acpHome, 'oversized-ws')
+      fs.mkdirSync(path.join(wsDir, '.gemini', 'rules'), { recursive: true })
+      fs.writeFileSync(path.join(wsDir, '.gemini', 'rules', 'giant.md'), 'X'.repeat(24_500))
+      const health = inspectMemoryHealth(path.join(acpHome, '.gemini', 'memory'), [wsDir])
+      assert.strictEqual(health.ruleLimitBytes, 24_000)
+      assert.ok(health.pluginRuleBytes > 0 && health.pluginRuleBytes <= 24_000)
+      assert.strictEqual(health.oversizedRuleFiles.length, 1)
+      assert.strictEqual(health.oversizedRuleFiles[0]?.scope, 'workspace')
+
+      const syntheticPluginRoot = path.join(acpHome, 'synthetic-plugin-rule-cap')
+      fs.mkdirSync(path.join(syntheticPluginRoot, 'rules'), { recursive: true })
+      fs.writeFileSync(path.join(syntheticPluginRoot, 'rules', 'AGENTS.md'), 'small')
+      fs.writeFileSync(path.join(syntheticPluginRoot, 'rules', 'extra.md'), 'P'.repeat(24_500))
+      const syntheticRuleAudit = auditRuleFiles({ pluginRoot: syntheticPluginRoot })
+      assert.strictEqual(syntheticRuleAudit.pluginRuleExceedsCap, true)
+      assert.ok(
+        syntheticRuleAudit.oversizedRuleFiles.some(
+          (entry: { scope: string; path: string }) =>
+            entry.scope === 'plugin' && entry.path.endsWith('extra.md'),
+        ),
+      )
+    } finally {
+      fs.rmSync(externalGeminiHome, { recursive: true, force: true })
+      fs.rmSync(acpHome, { recursive: true, force: true })
+    }
   })
 })

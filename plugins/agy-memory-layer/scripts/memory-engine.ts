@@ -18,6 +18,7 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { isDirectCliInvocation } from './cli-entrypoint.ts'
+import { auditRuleFiles } from './hook-io.ts'
 import {
   generateProjectMemoryMarkdown,
   generateRulesMarkdown,
@@ -1483,7 +1484,11 @@ function applySharedOwnerProjection(
     `---\ndescription: ${sharedDoc.description}\n---\n${sharedDoc.body}\n`
 }
 
-function runDoctor(memoryRoot: string, projectSlug: string): Record<string, unknown> {
+function runDoctor(
+  memoryRoot: string,
+  projectSlug: string,
+  workspacePath?: string,
+): Record<string, unknown> {
   const repoStatus = getMemoryRepositoryStatus(memoryRoot)
   const revision = getMemoryHeadRevision(memoryRoot)
   const drafts = listMemoryDrafts(memoryRoot)
@@ -1576,9 +1581,30 @@ function runDoctor(memoryRoot: string, projectSlug: string): Record<string, unkn
     estimatedActiveTokens <= 32_000 && palace.budget.totalBytesUsed <= MEMORY_LIMITS.totalBytes
   const unmigratedLegacyPaths = projection.legacyPaths
 
+  const ruleFiles = auditRuleFiles({ workspacePath })
+  const advisoryWarnings: string[] = ruleFiles.oversizedRuleFiles
+    .filter((entry) => entry.scope === 'workspace')
+    .map(
+      (entry) => `Rule file exceeds Antigravity 24,000-byte cap: ${entry.path} (${entry.bytes} B)`,
+    )
+
   const issues: string[] = []
   if (repoStatus.state !== 'clean') issues.push(`MemFS working tree is ${repoStatus.state}.`)
-  if (projection.mode === 'conflict') issues.push(...projection.diagnostics)
+  const sharedSet = new Set(projection.sharedDiagnostics ?? [])
+  const nativeProjectionDiagnostics =
+    projection.nativeDiagnostics ??
+    projection.diagnostics.filter((diagnostic) => !sharedSet.has(diagnostic))
+  const sharedProjectionDiagnostics = projection.sharedDiagnostics ?? []
+  if (projection.mode === 'conflict') {
+    issues.push(...projection.diagnostics)
+  } else {
+    if (nativeProjectionDiagnostics.length > 0) {
+      issues.push(...nativeProjectionDiagnostics)
+    }
+    if (sharedProjectionDiagnostics.length > 0) {
+      advisoryWarnings.push(...sharedProjectionDiagnostics)
+    }
+  }
   if (!withinBudget) {
     issues.push(
       `Always-loaded memory (~${estimatedActiveTokens} tokens) or total bytes exceeds ceiling.`,
@@ -1591,6 +1617,13 @@ function runDoctor(memoryRoot: string, projectSlug: string): Record<string, unkn
   }
   if (missingDescriptions.length > 0) {
     issues.push(`Missing frontmatter description in: ${missingDescriptions.join(', ')}`)
+  }
+  for (const entry of ruleFiles.oversizedRuleFiles) {
+    if (entry.scope === 'plugin') {
+      issues.push(
+        `Plugin rule file exceeds Antigravity 24,000-byte cap: ${entry.path} (${entry.bytes} B)`,
+      )
+    }
   }
 
   return {
@@ -1619,6 +1652,9 @@ function runDoctor(memoryRoot: string, projectSlug: string): Record<string, unkn
       baseRevision: d.baseRevision,
       editedPaths: Object.keys(d.edits),
     })),
+    ruleFiles,
+    projectionDiagnostics: projection.diagnostics,
+    advisoryWarnings,
     issues,
   }
 }
@@ -1644,6 +1680,7 @@ export function manageMemory(options: ManageMemoryOptions): Record<string, unkno
         repositoryState: repoStatus.state,
         layoutMode: projection?.mode ?? 'empty',
         revision,
+        diagnostics: projection?.diagnostics ?? [],
         activeDrafts: drafts.map((d) => ({
           id: d.id,
           baseRevision: d.baseRevision,
@@ -1665,7 +1702,7 @@ export function manageMemory(options: ManageMemoryOptions): Record<string, unkno
     }
 
     case 'doctor':
-      return runDoctor(memoryRoot, projectSlug)
+      return runDoctor(memoryRoot, projectSlug, workspacePath)
 
     case 'palace': {
       const revision = getMemoryHeadRevision(memoryRoot)

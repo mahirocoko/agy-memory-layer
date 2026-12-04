@@ -3,12 +3,15 @@ import { execFileSync, spawn } from 'node:child_process'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import { PassThrough } from 'node:stream'
 import { test } from 'node:test'
+import { pathToFileURL } from 'node:url'
 import { generatePreInvocationContext } from '../plugins/agy-memory-layer/scripts/hook-inject-memory.ts'
 import { runStopHook } from '../plugins/agy-memory-layer/scripts/hook-memory-status.ts'
 import {
   inspectCommittedMemoryProjection,
   parseMemoryDocument,
+  renderCommittedMemoryProjection,
 } from '../plugins/agy-memory-layer/scripts/layered-memory.ts'
 import {
   commitMemoryDraft,
@@ -18,7 +21,12 @@ import {
   manageMemory,
   migrateMemoryToV2,
 } from '../plugins/agy-memory-layer/scripts/memory-engine.ts'
-import { handleMcpMessage } from '../plugins/agy-memory-layer/scripts/memory-mcp-server.ts'
+import {
+  compactRecallPayloadToBudget,
+  handleMcpMessage,
+  MCP_INLINE_TARGET_BYTES,
+  runMcpStdioServer,
+} from '../plugins/agy-memory-layer/scripts/memory-mcp-server.ts'
 import { reflectMemory } from '../plugins/agy-memory-layer/scripts/memory-reflect.ts'
 import {
   childIndexDescription,
@@ -44,6 +52,10 @@ import {
   readScopedMemoryHistory,
   renderOfflinePalaceHtml,
 } from '../plugins/agy-memory-layer/scripts/palace-render.ts'
+import {
+  resolveBrainDirs,
+  searchRecall,
+} from '../plugins/agy-memory-layer/scripts/recall-engine.ts'
 import {
   getProjectReflectionStepEntry,
   getReflectionPolicy,
@@ -620,7 +632,7 @@ test('Offline Letta-grammar Palace HTML renderer: 4 views, nested folders, scopi
       projectSlug: slugA,
       revision: 'abc123456789',
       capturedAt: '2026-11-23T00:00:00.000Z',
-      pluginVersion: '1.25.1',
+      pluginVersion: '1.26.0',
       files: [
         {
           path: 'Core.md',
@@ -1888,6 +1900,801 @@ test('Palace mahiro-pi parity: learnings external classification, per-file lastC
     const healthRes = inspectMemoryHealth(multiRoot, [wsAlpha])
     assert.equal(healthRes.healthy, true)
   } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true })
+  }
+})
+
+test('MCP hardening: canonical lazy manifest, Content-Length dual framing, batches, 2025-11-25, lazy roots/list, schema-compat minimal, compact JSON, recall byte cap, and 24 KB doctor audit', async () => {
+  const tempRoot = createTempDir('agy-mcp-hardening-')
+  const memoryRoot = path.join(tempRoot, 'memory')
+  const workspace = path.join(tempRoot, 'demo-ws')
+  fs.mkdirSync(workspace, { recursive: true })
+  const slug = resolveProjectSlug(workspace, memoryRoot)
+
+  try {
+    initGitRepoWithCommits(memoryRoot, {
+      'Core.md': '# Core\nHardening test companion.\n',
+      'index.md': `# Index\n\n- [[projects/${slug}/system/overview.md]] — Overview\n`,
+      [`projects/${slug}/system/index.md`]: `# Project Index\n\n- [[projects/${slug}/system/overview.md]] — Overview\n`,
+      [`projects/${slug}/system/overview.md`]:
+        '---\ndescription: Demo workspace overview\n---\n# Overview\nLazy roots resolved project.\n',
+    })
+
+    // 1. mcp_config.json uses canonical lazy registration without per-tool overrides
+    const mcpConfig = JSON.parse(
+      fs.readFileSync(path.resolve('plugins/agy-memory-layer/mcp_config.json'), 'utf-8'),
+    ) as {
+      mcpServers: {
+        'agy-memory': {
+          command?: string
+          args?: string[]
+          tools?: Record<string, { eager?: boolean }>
+        }
+      }
+    }
+    const serverConfig = mcpConfig.mcpServers['agy-memory']
+    assert.equal(serverConfig.command, './scripts/mcp-server.sh')
+    assert.deepEqual(serverConfig.args, [])
+    assert.equal(
+      serverConfig.tools,
+      undefined,
+      'mcp_config.json should omit per-tool tools overrides so Agy lazy-loads all 6 tools cleanly',
+    )
+
+    // 2. Protocol 2025-11-25 + resources/list + resources/templates/list + prompts/list + eager toolSummary + compact JSON
+    const init2025 = await handleMcpMessage({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: '2025-11-25', clientInfo: { name: 'test', version: '1.0' } },
+    })
+    assert.equal(
+      (init2025?.result as { protocolVersion: string } | undefined)?.protocolVersion,
+      '2025-11-25',
+    )
+    const resourcesRes = await handleMcpMessage({ jsonrpc: '2.0', id: 2, method: 'resources/list' })
+    assert.deepEqual(resourcesRes?.result, { resources: [] })
+    const templatesRes = await handleMcpMessage({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'resources/templates/list',
+    })
+    assert.deepEqual(templatesRes?.result, { resourceTemplates: [] })
+    const promptsRes = await handleMcpMessage({ jsonrpc: '2.0', id: 4, method: 'prompts/list' })
+    assert.deepEqual(promptsRes?.result, { prompts: [] })
+
+    const eagerCallResp = await handleMcpMessage(
+      {
+        jsonrpc: '2.0',
+        id: 5,
+        method: 'tools/call',
+        params: {
+          name: 'agent_memory_read',
+          arguments: { path: 'Core.md', toolSummary: 'Read core memory' },
+        },
+      },
+      { memoryRoot, workspacePath: workspace },
+    )
+    const eagerCallResult = eagerCallResp?.result as {
+      isError?: boolean
+      content: Array<{ text: string }>
+    }
+    assert.equal(eagerCallResult.isError, undefined)
+    const rawToolText = eagerCallResult.content[0]?.text ?? ''
+    assert.equal(rawToolText.includes('\n  '), false, 'MCP tool output should use compact JSON')
+
+    const stillRejectsBogus = await handleMcpMessage(
+      {
+        jsonrpc: '2.0',
+        id: 6,
+        method: 'tools/call',
+        params: {
+          name: 'agent_memory_read',
+          arguments: { path: 'Core.md', toolSummary: 'ok', bogus: true },
+        },
+      },
+      { memoryRoot, workspacePath: workspace },
+    )
+    assert.equal((stillRejectsBogus?.result as { isError?: boolean } | undefined)?.isError, true)
+
+    // 3. schemaCompat: 'minimal' strips range/length/additionalProperties & ['string', 'null'] unions
+    const minimalToolsResp = await handleMcpMessage(
+      { jsonrpc: '2.0', id: 7, method: 'tools/list' },
+      { schemaCompat: 'minimal' },
+    )
+    const minimalTools =
+      (
+        minimalToolsResp?.result as
+          | {
+              tools: Array<{ name: string; inputSchema: Record<string, unknown> }>
+            }
+          | undefined
+      )?.tools ?? []
+    const minimalEditSchema = minimalTools.find((t) => t.name === 'agent_memory_edit')
+      ?.inputSchema as {
+      additionalProperties?: unknown
+      properties: Record<string, { type?: unknown }>
+    }
+    assert.equal(minimalEditSchema.additionalProperties, undefined)
+    assert.equal(minimalEditSchema.properties.expectedHash?.type, 'string')
+    const minimalRecallSchema = minimalTools.find((t) => t.name === 'continuity_recall')
+      ?.inputSchema as {
+      properties: {
+        query?: { minLength?: unknown }
+        limit?: { minimum?: unknown; maximum?: unknown }
+      }
+    }
+    assert.equal(minimalRecallSchema.properties.query?.minLength, undefined)
+    assert.equal(minimalRecallSchema.properties.limit?.minimum, undefined)
+    assert.equal(minimalRecallSchema.properties.limit?.maximum, undefined)
+
+    // 4. In-memory runMcpStdioServer: Content-Length framing, batch arrays, empty batch, and lazy roots/list
+    const parseContentLengthFrames = (raw: string): unknown[] => {
+      const messages: unknown[] = []
+      let rest = raw
+      while (rest.length > 0) {
+        const match = /^Content-Length:\s*(\d+)\r\n\r\n/i.exec(rest)
+        if (!match) break
+        const len = Number(match[1])
+        const bodyStart = match[0].length
+        const bodyBuf = Buffer.from(rest.slice(bodyStart), 'utf8')
+        messages.push(JSON.parse(bodyBuf.subarray(0, len).toString('utf8')))
+        rest = bodyBuf.subarray(len).toString('utf8')
+      }
+      return messages
+    }
+    const toClFrame = (obj: unknown): string => {
+      const json = JSON.stringify(obj)
+      return `Content-Length: ${Buffer.byteLength(json, 'utf8')}\r\n\r\n${json}`
+    }
+
+    const inputStream = new PassThrough()
+    const outputStream = new PassThrough()
+    let capturedOut = ''
+    outputStream.setEncoding('utf8')
+    let serverEnded = false
+    let notifyOutput!: () => void
+    let outputSignal = new Promise<void>((r) => {
+      notifyOutput = r
+    })
+    outputStream.on('data', (chunk: string) => {
+      capturedOut += chunk
+      notifyOutput()
+      outputSignal = new Promise<void>((r) => {
+        notifyOutput = r
+      })
+    })
+    const waitForOut = async (predicate: (frames: unknown[]) => boolean): Promise<unknown[]> => {
+      const deadline = Date.now() + 3000
+      while (Date.now() < deadline) {
+        const frames = parseContentLengthFrames(capturedOut)
+        if (predicate(frames)) return frames
+        await Promise.race([outputSignal, new Promise<void>((resolve) => setTimeout(resolve, 25))])
+      }
+      return parseContentLengthFrames(capturedOut)
+    }
+
+    runMcpStdioServer(inputStream, outputStream, {
+      context: { memoryRoot },
+      rootsTimeoutMs: 500,
+      onEnd: () => {
+        serverEnded = true
+      },
+    })
+
+    // Initialize with roots capability
+    inputStream.write(
+      toClFrame({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-11-25',
+          capabilities: { roots: { listChanged: true } },
+          clientInfo: { name: 'test-roots', version: '1.0' },
+        },
+      }),
+    )
+    const afterInit = await waitForOut((frames) => frames.length >= 1)
+    assert.equal((afterInit[0] as { id: number }).id, 1)
+
+    // Send empty batch + normal batch (including notification)
+    inputStream.write(toClFrame([]))
+    inputStream.write(
+      toClFrame([
+        { jsonrpc: '2.0', method: 'notifications/initialized' },
+        { jsonrpc: '2.0', id: 2, method: 'ping' },
+      ]),
+    )
+    const afterBatch = await waitForOut((frames) => frames.length >= 3)
+    assert.equal((afterBatch[1] as { error?: { code: number } }).error?.code, -32600)
+    assert.deepEqual(afterBatch[2], [{ jsonrpc: '2.0', id: 2, result: {} }])
+
+    // Now call tools/call without workspace -> server initiates roots/list, client responds with workspace file:// URI
+    inputStream.write(
+      toClFrame({
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: { name: 'agent_memory_manage', arguments: { action: 'status' } },
+      }),
+    )
+    const afterRootsReq = await waitForOut((frames) =>
+      frames.some((f) => (f as { method?: string }).method === 'roots/list'),
+    )
+    const rootsReq = afterRootsReq.find(
+      (f) => (f as { method?: string }).method === 'roots/list',
+    ) as { id: string }
+    assert.ok(rootsReq?.id)
+    inputStream.write(
+      toClFrame({
+        jsonrpc: '2.0',
+        id: rootsReq.id,
+        result: { roots: [{ uri: pathToFileURL(workspace).href, name: 'demo-ws' }] },
+      }),
+    )
+    const afterStatus = await waitForOut((frames) =>
+      frames.some((f) => (f as { id?: unknown }).id === 3),
+    )
+    const statusFrame = afterStatus.find((f) => (f as { id?: unknown }).id === 3) as {
+      result: { content: Array<{ text: string }> }
+    }
+    const statusJson = JSON.parse(statusFrame.result.content[0]?.text ?? '{}') as {
+      projectSlug: string
+    }
+    assert.equal(statusJson.projectSlug, slug)
+
+    inputStream.end()
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    assert.equal(serverEnded, true)
+
+    // 4b. Pipelined initialize + tools/call keeps initialize response before roots/list
+    const encodeCl = (msg: unknown): string => {
+      const body = JSON.stringify(msg)
+      return `Content-Length: ${Buffer.byteLength(body, 'utf8')}\r\n\r\n${body}`
+    }
+    let pipeOut = ''
+    let pipeEnded = false
+    const pipeIn = new PassThrough()
+    const pipeOutStream = new PassThrough()
+    pipeOutStream.on('data', (chunk) => {
+      pipeOut += String(chunk)
+    })
+    runMcpStdioServer(pipeIn, pipeOutStream, {
+      context: { memoryRoot },
+      rootsTimeoutMs: 80,
+      onEnd: () => {
+        pipeEnded = true
+      },
+    })
+    pipeIn.write(
+      encodeCl({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-11-25',
+          capabilities: { roots: {} },
+          clientInfo: { name: 'pipe-test', version: '1.0' },
+        },
+      }) +
+        encodeCl({
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'tools/call',
+          params: { name: 'agent_memory_manage', arguments: { action: 'status' } },
+        }),
+    )
+    await new Promise((resolve) => setTimeout(resolve, 160))
+    pipeIn.end()
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    assert.equal(pipeEnded, true)
+    const pipeFrames = parseContentLengthFrames(pipeOut) as Array<{
+      id?: unknown
+      method?: string
+      result?: unknown
+    }>
+    assert.equal(pipeFrames[0]?.id, 1)
+    assert.ok(pipeFrames[0]?.result)
+    const rootsIdx = pipeFrames.findIndex((f) => f.method === 'roots/list')
+    const callIdx = pipeFrames.findIndex((f) => f.id === 2)
+    assert.ok(rootsIdx >= 1, 'roots/list must be emitted after initialize response')
+    assert.ok(callIdx > rootsIdx, 'tools/call response must arrive after roots/list resolves')
+
+    // 4c. Batch [initialize, tools/call] completes without blocking on rootsTimeoutMs and preserves rootsDirty
+    let batchOut = ''
+    let batchEnded = false
+    const batchIn = new PassThrough()
+    const batchOutStream = new PassThrough()
+    batchOutStream.on('data', (chunk) => {
+      batchOut += String(chunk)
+    })
+    runMcpStdioServer(batchIn, batchOutStream, {
+      context: { memoryRoot },
+      rootsTimeoutMs: 800,
+      onEnd: () => {
+        batchEnded = true
+      },
+    })
+    const batchStart = Date.now()
+    batchIn.write(
+      encodeCl([
+        {
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: {
+            protocolVersion: '2025-11-25',
+            capabilities: { roots: {} },
+            clientInfo: { name: 'batch-test', version: '1.0' },
+          },
+        },
+        {
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'tools/call',
+          params: { name: 'agent_memory_manage', arguments: { action: 'status' } },
+        },
+      ]),
+    )
+    await new Promise((resolve) => setTimeout(resolve, 40))
+    const batchElapsedMs = Date.now() - batchStart
+    assert.ok(batchElapsedMs < 400, `batch [initialize, tools/call] took ${batchElapsedMs}ms`)
+    const initialBatchFrames = parseContentLengthFrames(batchOut)
+    assert.equal(initialBatchFrames.length, 1)
+    assert.ok(Array.isArray(initialBatchFrames[0]))
+    assert.equal(
+      (initialBatchFrames[0] as Array<{ id?: unknown }>).map((entry) => entry.id).join(','),
+      '1,2',
+    )
+    batchIn.write(
+      encodeCl({
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: { name: 'agent_memory_manage', arguments: { action: 'status' } },
+      }),
+    )
+    await new Promise((resolve) => setTimeout(resolve, 40))
+    const postBatchFrames = parseContentLengthFrames(batchOut) as Array<{
+      id?: unknown
+      method?: string
+    }>
+    const deferredRootsReq = postBatchFrames.find((f) => f.method === 'roots/list')
+    assert.ok(deferredRootsReq, 'rootsDirty must remain true for the next tools/call')
+    if (deferredRootsReq && deferredRootsReq.id !== undefined) {
+      batchIn.write(encodeCl({ jsonrpc: '2.0', id: deferredRootsReq.id, result: { roots: [] } }))
+      await new Promise((resolve) => setTimeout(resolve, 40))
+    }
+    batchIn.end()
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    assert.equal(batchEnded, true)
+    const finalBatchFrames = parseContentLengthFrames(batchOut) as Array<{ id?: unknown }>
+    assert.ok(finalBatchFrames.some((f) => f.id === 3))
+
+    // 4d. Chunked oversized Content-Length frame returns -32600 without corrupting subsequent frames
+    let overOut = ''
+    let overEnded = false
+    const overIn = new PassThrough()
+    const overOutStream = new PassThrough()
+    overOutStream.on('data', (chunk) => {
+      overOut += String(chunk)
+    })
+    runMcpStdioServer(overIn, overOutStream, {
+      context: { memoryRoot },
+      maxFrameBytes: 256,
+      onEnd: () => {
+        overEnded = true
+      },
+    })
+    const oversizedFrame = encodeCl({
+      jsonrpc: '2.0',
+      id: 9,
+      method: 'ping',
+      params: { pad: 'X'.repeat(350) },
+    })
+    const splitAt = Math.floor(oversizedFrame.length / 2)
+    overIn.write(oversizedFrame.slice(0, splitAt))
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    overIn.write(
+      oversizedFrame.slice(splitAt) + encodeCl({ jsonrpc: '2.0', id: 10, method: 'ping' }),
+    )
+    overIn.end()
+    await new Promise((resolve) => setTimeout(resolve, 40))
+    assert.equal(overEnded, true)
+    const overFrames = parseContentLengthFrames(overOut) as Array<{
+      id?: unknown
+      result?: unknown
+      error?: { code?: number }
+    }>
+    assert.equal(overFrames.length, 2)
+    assert.equal(overFrames[0]?.error?.code, -32600)
+    assert.equal(overFrames[1]?.id, 10)
+    assert.deepEqual(overFrames[1]?.result, {})
+    assert.equal(
+      overFrames.some((f) => f.error?.code === -32700),
+      false,
+    )
+
+    // 5. Live subprocess Content-Length framing + unanswered roots/list on EOF does not hang + --schema-compat=minimal
+    const liveOut = await new Promise<string>((resolve, reject) => {
+      const child = spawn(
+        process.execPath,
+        [
+          '--experimental-strip-types',
+          path.resolve('plugins/agy-memory-layer/scripts/memory-mcp-server.ts'),
+          '--schema-compat=minimal',
+        ],
+        {
+          env: { ...process.env, AGY_MEMORY_DIR: memoryRoot },
+          stdio: ['pipe', 'pipe', 'pipe'],
+        },
+      )
+      let stdout = ''
+      let stderr = ''
+      const timer = setTimeout(() => {
+        child.kill('SIGKILL')
+        reject(new Error(`Live Content-Length MCP subprocess timed out: ${stderr}`))
+      }, 10_000)
+      child.stdout.setEncoding('utf8')
+      child.stderr.setEncoding('utf8')
+      child.stdout.on('data', (c: string) => {
+        stdout += c
+      })
+      child.stderr.on('data', (c: string) => {
+        stderr += c
+      })
+      child.on('close', (code) => {
+        clearTimeout(timer)
+        if (code !== 0) {
+          reject(new Error(`Unexpected exit ${String(code)}: ${stderr}`))
+          return
+        }
+        resolve(stdout)
+      })
+      child.stdin.write(
+        toClFrame({
+          jsonrpc: '2.0',
+          id: 10,
+          method: 'initialize',
+          params: { protocolVersion: '2025-11-25', capabilities: { roots: {} } },
+        }),
+      )
+      child.stdin.write(toClFrame({ jsonrpc: '2.0', id: 11, method: 'tools/list' }))
+      child.stdin.write(
+        toClFrame({
+          jsonrpc: '2.0',
+          id: 12,
+          method: 'tools/call',
+          params: { name: 'agent_memory_read', arguments: { path: 'Core.md' } },
+        }),
+      )
+      child.stdin.end()
+    })
+    const liveFrames = parseContentLengthFrames(liveOut)
+    assert.ok(liveFrames.some((f) => (f as { id?: unknown }).id === 10))
+    assert.ok(liveFrames.some((f) => (f as { id?: unknown }).id === 11))
+    assert.ok(liveFrames.some((f) => (f as { id?: unknown }).id === 12))
+
+    // 6. continuity_recall payload compaction <= 8,800 UTF-8 bytes
+    const hugeHits = Array.from({ length: 12 }, (_, idx) => ({
+      convId: `conv-${idx}`,
+      shortId: `c${idx}`,
+      mtime: '2026-12-04T00:00:00.000Z',
+      score: 1 - idx * 0.05,
+      bm25Score: 0.8,
+      vectorScore: 0.7,
+      matchedKeywords: ['alpha', 'beta'],
+      firstPrompt: `🚀 ${'รายละเอียดงาน '.repeat(40)}`,
+      snippet: `📌 ${'ผลลัพธ์สำคัญ '.repeat(80)}`,
+      stepCount: 10 + idx,
+    }))
+    const compactedRecall = compactRecallPayloadToBudget({
+      authority: 'non-binding historical evidence only',
+      mode: 'hybrid',
+      count: hugeHits.length,
+      hits: hugeHits,
+    })
+    assert.ok(Buffer.byteLength(JSON.stringify(compactedRecall), 'utf8') <= MCP_INLINE_TARGET_BYTES)
+    assert.equal(compactedRecall.truncated, true)
+    assert.equal(compactedRecall.totalMatches, 12)
+
+    // 7. runDoctor detects oversized (>24,000 B) workspace AGENTS.md as advisoryWarning without failing plugin health
+    fs.writeFileSync(path.join(workspace, 'AGENTS.md'), 'A'.repeat(25_000), 'utf-8')
+    const doctorWithLargeRule = manageMemory({
+      memoryRoot,
+      workspacePath: workspace,
+      projectSlug: slug,
+      action: 'doctor',
+    }) as {
+      healthy: boolean
+      advisoryWarnings: string[]
+      ruleFiles: {
+        ruleLimitBytes: number
+        pluginRuleExceedsCap: boolean
+        oversizedRuleFiles: Array<{ path: string; bytes: number; scope: string }>
+      }
+    }
+    assert.equal(doctorWithLargeRule.healthy, true)
+    assert.equal(doctorWithLargeRule.ruleFiles.ruleLimitBytes, 24_000)
+    assert.equal(doctorWithLargeRule.ruleFiles.pluginRuleExceedsCap, false)
+    assert.equal(doctorWithLargeRule.ruleFiles.oversizedRuleFiles.length, 1)
+    assert.equal(doctorWithLargeRule.ruleFiles.oversizedRuleFiles[0]?.scope, 'workspace')
+    assert.ok(doctorWithLargeRule.advisoryWarnings[0]?.includes('24,000-byte cap'))
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true })
+  }
+})
+
+test('recall-engine streams T3 ACP transcripts, drops EPHEMERAL_MESSAGE & >256 KiB lines, and strips T3 wrappers', async () => {
+  const tempHome = createTempDir('agy-recall-stream-')
+  const prevHome = process.env.HOME
+  const cliBrainDir = path.join(tempHome, '.gemini', 'antigravity-cli', 'brain')
+  const t3AcpBrainDir = path.join(
+    tempHome,
+    '.t3',
+    'userdata',
+    'providers',
+    'antigravity',
+    'test-profile',
+    'antigravity-acp',
+    'brain',
+  )
+  const convLogDir = path.join(t3AcpBrainDir, 'conv-t3-streaming', '.system_generated', 'logs')
+
+  try {
+    process.env.HOME = tempHome
+    fs.mkdirSync(path.join(cliBrainDir, 'conv-cli-empty', '.system_generated', 'logs'), {
+      recursive: true,
+    })
+    fs.mkdirSync(convLogDir, { recursive: true })
+
+    const discoveredDirs = resolveBrainDirs(tempHome)
+    assert.equal(discoveredDirs.includes(cliBrainDir), true)
+    assert.equal(discoveredDirs.includes(t3AcpBrainDir), true)
+
+    const transcriptLines = [
+      JSON.stringify({
+        step_index: 0,
+        type: 'EPHEMERAL_MESSAGE',
+        created_at: '2026-12-04T03:00:00Z',
+        content: `ephemeral_noise_xyzzy ${'X'.repeat(300_000)}`,
+      }),
+      JSON.stringify({
+        step_index: 1,
+        type: 'EPHEMERAL_MESSAGE',
+        created_at: '2026-12-04T03:00:01Z',
+        content: '[MemFS Active Memory] ephemeral_hook_noise_token',
+      }),
+      JSON.stringify({
+        step_index: 2,
+        type: 'SYSTEM_MESSAGE',
+        created_at: '2026-12-04T03:00:02Z',
+        content: 'system_noise_token',
+      }),
+      JSON.stringify({
+        step_index: 3,
+        type: 'CHECKPOINT',
+        created_at: '2026-12-04T03:00:03Z',
+        content: 'checkpoint_noise_token',
+      }),
+      JSON.stringify({
+        step_index: 4,
+        type: 'USER_INPUT',
+        created_at: '2026-12-04T03:00:04Z',
+        content: `oversized_line_token ${'Y'.repeat(300_000)}`,
+      }),
+      JSON.stringify({
+        step_index: 5,
+        type: 'USER_INPUT',
+        created_at: '2026-12-04T03:00:05Z',
+        content:
+          '<USER_REQUEST>\n<t3_code_instructions>Boilerplate instructions</t3_code_instructions>\n\n<user_request>\nInvestigate streaming recall signal_unique_alpha\n</user_request><runtime_info>hidden runtime</runtime_info>\n</USER_REQUEST>',
+      }),
+      JSON.stringify({
+        step_index: 6,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-04T03:00:06Z',
+        content: `Verified streaming chunk parser for signal_unique_alpha. ${'z'.repeat(280)} literal quote "type":"EPHEMERAL_MESSAGE" planner_signal_beta.`,
+      }),
+    ]
+    fs.writeFileSync(
+      path.join(convLogDir, 'transcript.jsonl'),
+      `${transcriptLines.join('\n')}\n`,
+      'utf-8',
+    )
+
+    assert.equal(
+      (await searchRecall('ephemeral_noise_xyzzy', { mode: 'keyword', limit: 5 })).length,
+      0,
+    )
+    assert.equal(
+      (await searchRecall('ephemeral_hook_noise_token', { mode: 'keyword', limit: 5 })).length,
+      0,
+    )
+    assert.equal(
+      (await searchRecall('system_noise_token', { mode: 'keyword', limit: 5 })).length,
+      0,
+    )
+    assert.equal(
+      (await searchRecall('checkpoint_noise_token', { mode: 'keyword', limit: 5 })).length,
+      0,
+    )
+    assert.equal(
+      (await searchRecall('oversized_line_token', { mode: 'keyword', limit: 5 })).length,
+      0,
+    )
+
+    const keywordHits = await searchRecall('signal_unique_alpha', { mode: 'keyword', limit: 5 })
+    assert.equal(keywordHits.length, 1)
+    assert.equal(keywordHits[0]?.convId, 'conv-t3-streaming')
+    assert.equal(keywordHits[0]?.firstPrompt, 'Investigate streaming recall signal_unique_alpha')
+    const prevAgyBrainDir = process.env.AGY_BRAIN_DIR
+    try {
+      process.env.AGY_BRAIN_DIR = path.join(tempHome, 'ignored-override-brain-dir')
+      const explicitHomeDirs = resolveBrainDirs(tempHome)
+      assert.equal(
+        explicitHomeDirs.some((dir) => dir.includes('ignored-override-brain-dir')),
+        false,
+      )
+      assert.ok(explicitHomeDirs.some((dir) => dir.startsWith(tempHome)))
+    } finally {
+      if (prevAgyBrainDir === undefined) delete process.env.AGY_BRAIN_DIR
+      else process.env.AGY_BRAIN_DIR = prevAgyBrainDir
+    }
+
+    const hybridHits = await searchRecall('signal_unique_alpha', { mode: 'hybrid', limit: 5 })
+    assert.equal(hybridHits.length, 1)
+    assert.equal(hybridHits[0]?.convId, 'conv-t3-streaming')
+
+    const plannerLiteralHits = await searchRecall('planner_signal_beta', {
+      mode: 'keyword',
+      limit: 5,
+    })
+    assert.equal(plannerLiteralHits.length, 1)
+    assert.equal(plannerLiteralHits[0]?.convId, 'conv-t3-streaming')
+  } finally {
+    if (prevHome === undefined) delete process.env.HOME
+    else process.env.HOME = prevHome
+    fs.rmSync(tempHome, { recursive: true, force: true })
+  }
+})
+
+test('status and doctor align projectionDiagnostics and omit malformed-files footer for shared-source diagnostics alone', () => {
+  const tempRoot = createTempDir('agy-diag-alignment-')
+  const memoryRoot = path.join(tempRoot, 'memory')
+  const workspace = path.join(tempRoot, 'workspace')
+  fs.mkdirSync(workspace, { recursive: true })
+  const projectSlug = resolveProjectSlug(workspace, memoryRoot)
+  const prevSharedEnabled = process.env.AGY_SHARED_MEMORY_ENABLED
+  const prevSharedSourceRoot = process.env.AGY_SHARED_MEMORY_SOURCE_ROOT
+
+  try {
+    manageMemory({
+      memoryRoot,
+      workspacePath: workspace,
+      projectSlug,
+      action: 'init',
+    })
+
+    const missingSourceRoot = path.join(tempRoot, 'missing-shared-source')
+    process.env.AGY_SHARED_MEMORY_ENABLED = '1'
+    process.env.AGY_SHARED_MEMORY_SOURCE_ROOT = missingSourceRoot
+
+    const statusRes = manageMemory({
+      memoryRoot,
+      workspacePath: workspace,
+      projectSlug,
+      action: 'status',
+    }) as {
+      healthy: boolean
+      diagnostics: string[]
+    }
+    assert.equal(statusRes.healthy, false)
+    assert.equal(statusRes.diagnostics.length, 1)
+    assert.ok(statusRes.diagnostics[0]?.includes('does not exist'))
+
+    const doctorRes = manageMemory({
+      memoryRoot,
+      workspacePath: workspace,
+      projectSlug,
+      action: 'doctor',
+    }) as {
+      healthy: boolean
+      issues: string[]
+      projectionDiagnostics: string[]
+      advisoryWarnings: string[]
+    }
+    assert.equal(doctorRes.healthy, true)
+    assert.equal(doctorRes.issues.length, 0)
+    assert.equal(doctorRes.projectionDiagnostics.length, 1)
+    assert.ok(doctorRes.projectionDiagnostics[0]?.includes('does not exist'))
+    assert.ok(doctorRes.advisoryWarnings.some((warning) => warning.includes('does not exist')))
+
+    const healthRes = inspectMemoryHealth(memoryRoot, [workspace])
+    assert.equal(healthRes.healthy, true)
+    assert.equal(healthRes.issues.length, 0)
+    assert.ok(healthRes.advisoryWarnings.some((warning) => warning.includes('does not exist')))
+
+    const projection = inspectCommittedMemoryProjection(memoryRoot, projectSlug)
+    const renderedSharedOnly = renderCommittedMemoryProjection(memoryRoot, projection)
+    assert.ok(renderedSharedOnly.includes('### ⚠️ Layered Memory Diagnostics'))
+    assert.ok(renderedSharedOnly.includes('does not exist'))
+    assert.equal(
+      renderedSharedOnly.includes('Malformed committed files were excluded from active memory.'),
+      false,
+    )
+
+    const renderedWithMalformed = renderCommittedMemoryProjection(memoryRoot, {
+      ...projection,
+      diagnostics: [...projection.diagnostics, 'reference/broken.md: malformed frontmatter'],
+    })
+    assert.equal(
+      renderedWithMalformed.includes('Malformed committed files were excluded from active memory.'),
+      true,
+    )
+
+    const renderedMissingSource = renderCommittedMemoryProjection(memoryRoot, {
+      ...projection,
+      diagnostics: ['Shared read is enabled but sourceRoot is not set.'],
+      nativeDiagnostics: [],
+      sharedDiagnostics: ['Shared read is enabled but sourceRoot is not set.'],
+    })
+    assert.equal(
+      renderedMissingSource.includes('Malformed committed files were excluded from active memory.'),
+      false,
+    )
+
+    const renderedSharedMalformed = renderCommittedMemoryProjection(memoryRoot, {
+      ...projection,
+      diagnostics: ['Shared shared.md has malformed document frontmatter: missing description'],
+      nativeDiagnostics: [],
+      sharedDiagnostics: [
+        'Shared shared.md has malformed document frontmatter: missing description',
+      ],
+    })
+    assert.equal(
+      renderedSharedMalformed.includes(
+        'Malformed committed files were excluded from active memory.',
+      ),
+      true,
+    )
+
+    const brokenNativePath = path.join(memoryRoot, 'system', 'broken.md')
+    fs.mkdirSync(path.dirname(brokenNativePath), { recursive: true })
+    fs.writeFileSync(brokenNativePath, '# missing frontmatter\nbody\n', 'utf-8')
+    execFileSync('git', ['-C', memoryRoot, 'add', '--', 'system/broken.md'], { stdio: 'ignore' })
+    execFileSync(
+      'git',
+      [
+        '-C',
+        memoryRoot,
+        '-c',
+        'user.name=test',
+        '-c',
+        'user.email=test@example.com',
+        'commit',
+        '-m',
+        'test: add malformed native memory file',
+      ],
+      { stdio: 'ignore' },
+    )
+    const doctorWithBrokenNative = manageMemory({
+      memoryRoot,
+      workspacePath: workspace,
+      action: 'doctor',
+    }) as { healthy: boolean; issues: string[] }
+    assert.equal(doctorWithBrokenNative.healthy, false)
+    assert.ok(doctorWithBrokenNative.issues.some((issue) => issue.includes('system/broken.md')))
+
+    const healthWithBrokenNative = inspectMemoryHealth(memoryRoot, [workspace])
+    assert.equal(healthWithBrokenNative.healthy, false)
+    assert.ok(healthWithBrokenNative.issues.some((issue) => issue.includes('system/broken.md')))
+  } finally {
+    if (prevSharedEnabled === undefined) delete process.env.AGY_SHARED_MEMORY_ENABLED
+    else process.env.AGY_SHARED_MEMORY_ENABLED = prevSharedEnabled
+    if (prevSharedSourceRoot === undefined) delete process.env.AGY_SHARED_MEMORY_SOURCE_ROOT
+    else process.env.AGY_SHARED_MEMORY_SOURCE_ROOT = prevSharedSourceRoot
     fs.rmSync(tempRoot, { recursive: true, force: true })
   }
 })

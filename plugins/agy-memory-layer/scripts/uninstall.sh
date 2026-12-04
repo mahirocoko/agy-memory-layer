@@ -15,8 +15,28 @@ if [ -z "${HOME:-}" ] || [ "$HOME" = "/" ]; then
 fi
 
 PURGE=false
-if [ "${1:-}" = "--purge" ]; then
-  if [ "${2:-}" != "--confirm-purge" ]; then
+SKIP_ACP=false
+HAS_PURGE_FLAG=false
+HAS_CONFIRM_PURGE_FLAG=false
+
+case "${AGY_MEMORY_SKIP_ACP:-}" in
+  1|true|TRUE|yes|YES|on|ON) SKIP_ACP=true ;;
+esac
+
+for arg in "$@"; do
+  case "$arg" in
+    --no-acp) SKIP_ACP=true ;;
+    --purge) HAS_PURGE_FLAG=true ;;
+    --confirm-purge) HAS_CONFIRM_PURGE_FLAG=true ;;
+    *)
+      echo "Unknown argument: $arg" >&2
+      exit 1
+      ;;
+  esac
+done
+
+if [ "$HAS_PURGE_FLAG" = true ]; then
+  if [ "$HAS_CONFIRM_PURGE_FLAG" != true ]; then
     echo "Refusing destructive purge without: --purge --confirm-purge" >&2
     exit 1
   fi
@@ -39,10 +59,58 @@ if [ "${1:-}" = "--purge" ]; then
     exit 1
   fi
   PURGE=true
-elif [ -n "${1:-}" ]; then
-  echo "Unknown argument: $1" >&2
+elif [ "$HAS_CONFIRM_PURGE_FLAG" = true ]; then
+  echo "Unknown argument: --confirm-purge" >&2
   exit 1
 fi
+
+discover_acp_plugin_links() {
+  if [ "$SKIP_ACP" = true ]; then
+    return 0
+  fi
+  local home_real
+  home_real="$(cd "${HOME}" 2>/dev/null && pwd -P || printf '%s' "${HOME}")"
+  local default_gemini_real
+  default_gemini_real="$(cd "${HOME}/.gemini" 2>/dev/null && pwd -P || printf '%s' "${HOME}/.gemini")"
+  local t3_root="${home_real}/.t3/userdata/providers/antigravity"
+  local candidates=""
+  if [ -d "$t3_root" ] && [ ! -L "$t3_root" ]; then
+    for profile in "$t3_root"/*; do
+      if [ -d "$profile" ] && [ ! -L "$profile" ]; then
+        local profile_real
+        profile_real="$(cd "$profile" 2>/dev/null && pwd -P || true)"
+        if [ -n "$profile_real" ]; then
+          case "$profile_real" in
+            "${home_real}/"*)
+              if [ -d "$profile_real/config" ] || [ -d "$profile_real/antigravity-acp" ]; then
+                candidates="${candidates}${profile_real}/config/plugins/${PLUGIN_NAME}"$'\n'
+              fi
+              ;;
+          esac
+        fi
+      fi
+    done
+  fi
+  if [ -n "${GEMINI_HOME:-}" ] && [ -d "${GEMINI_HOME}" ]; then
+    local resolved_gemini_home
+    resolved_gemini_home="$(cd "${GEMINI_HOME}" 2>/dev/null && pwd -P || true)"
+    if [ -n "$resolved_gemini_home" ] && [ "$resolved_gemini_home" != "$default_gemini_real" ]; then
+      local allow_gemini_home=false
+      case "$resolved_gemini_home" in
+        "${home_real}/"*) allow_gemini_home=true ;;
+      esac
+      case "${AGY_MEMORY_ALLOW_EXTERNAL_GEMINI_HOME:-}" in
+        1|true|TRUE|yes|YES|on|ON) allow_gemini_home=true ;;
+      esac
+      if [ "$allow_gemini_home" = true ]; then
+        if [ -d "$resolved_gemini_home/config" ] || [ -d "$resolved_gemini_home/antigravity-acp" ]; then
+          candidates="${candidates}${resolved_gemini_home}/config/plugins/${PLUGIN_NAME}"$'\n'
+        fi
+      fi
+    fi
+  fi
+  printf '%s' "$candidates" | awk 'NF && !seen[$0]++'
+}
 
 assert_owned_or_absent() {
   local link_path="$1"
@@ -62,6 +130,12 @@ assert_owned_or_absent() {
 assert_owned_or_absent "$TARGET_LINK"
 assert_owned_or_absent "$LEGACY_LINK"
 assert_owned_or_absent "$CONFIG_LINK"
+ACP_LINKS="$(discover_acp_plugin_links)"
+while IFS= read -r acp_link; do
+  if [ -n "$acp_link" ]; then
+    assert_owned_or_absent "$acp_link"
+  fi
+done <<< "$ACP_LINKS"
 
 remove_owned_link() {
   local link_path="$1"
@@ -87,6 +161,11 @@ fi
 remove_owned_link "$TARGET_LINK"
 remove_owned_link "$LEGACY_LINK"
 remove_owned_link "$CONFIG_LINK"
+while IFS= read -r acp_link; do
+  if [ -n "$acp_link" ]; then
+    remove_owned_link "$acp_link"
+  fi
+done <<< "$ACP_LINKS"
 echo "✓ Plugin removed from ${AGY_PLUGINS_DIR}"
 
 # 3. Check memory repository

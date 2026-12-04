@@ -44,6 +44,8 @@ export type MemoryProjection = {
   discoveryDirectories?: DirectoryIndexPointer[]
   directoriesTruncated?: boolean
   diagnostics: string[]
+  nativeDiagnostics?: string[]
+  sharedDiagnostics?: string[]
   legacyPaths: string[]
   layeredPaths: string[]
   sharedSource?: {
@@ -327,7 +329,8 @@ export const inspectCommittedMemoryProjection = (
   projectSlug: string,
   sharedSettings?: SharedMemorySettings,
 ): MemoryProjection => {
-  const diagnostics: string[] = []
+  const nativeDiagnostics: string[] = []
+  const sharedDiagnostics: string[] = []
   const globalSystemPaths = committedMarkdownFiles(memoryRoot, 'system').filter(
     (relativePath) => !isDirectoryIndexFile(relativePath),
   )
@@ -356,7 +359,7 @@ export const inspectCommittedMemoryProjection = (
   const legacyPaths = allLegacyActivePaths(memoryRoot)
 
   if (hasAnyLayered && legacyPaths.length > 0) {
-    diagnostics.push(
+    nativeDiagnostics.push(
       `Layered and legacy active memory overlap for ${projectSlug}; no active body was projected.`,
     )
     return {
@@ -366,7 +369,9 @@ export const inspectCommittedMemoryProjection = (
       globalSystem: [],
       projectSystem: [],
       external: [],
-      diagnostics,
+      diagnostics: [...nativeDiagnostics],
+      nativeDiagnostics,
+      sharedDiagnostics,
       legacyPaths,
       layeredPaths,
       sharedSource: null,
@@ -383,31 +388,37 @@ export const inspectCommittedMemoryProjection = (
 
   if (hasAnyLayered) {
     mode = 'layered'
-    coreDocuments = readRootCoreDocuments(memoryRoot, diagnostics)
+    coreDocuments = readRootCoreDocuments(memoryRoot, nativeDiagnostics)
     globalSystem = readLayeredDocuments(
       memoryRoot,
       globalSystemPaths,
       'global',
       'system',
-      diagnostics,
+      nativeDiagnostics,
     )
     projectSystem = readLayeredDocuments(
       memoryRoot,
       projectSystemPaths,
       'project',
       'system',
-      diagnostics,
+      nativeDiagnostics,
     )
     external = [
-      ...readLayeredDocuments(memoryRoot, globalReferencePaths, 'global', 'reference', diagnostics),
+      ...readLayeredDocuments(
+        memoryRoot,
+        globalReferencePaths,
+        'global',
+        'reference',
+        nativeDiagnostics,
+      ),
       ...readLayeredDocuments(
         memoryRoot,
         projectReferencePaths,
         'project',
         'reference',
-        diagnostics,
+        nativeDiagnostics,
       ),
-      ...readProcedureDocuments(memoryRoot, procedurePaths, diagnostics),
+      ...readProcedureDocuments(memoryRoot, procedurePaths, nativeDiagnostics),
     ].sort((left, right) => left.relativePath.localeCompare(right.relativePath))
     const indexed = projectedDirectoryIndexes(committedMarkdownFiles(memoryRoot, ''), projectSlug)
     discoveryDirectories = indexed.directories
@@ -425,7 +436,7 @@ export const inspectCommittedMemoryProjection = (
   if (settings.enabled) {
     const inspection = inspectSharedSource(settings, memoryRoot)
     if (!inspection.valid) {
-      diagnostics.push(...inspection.diagnostics)
+      sharedDiagnostics.push(...inspection.diagnostics)
     } else if (inspection.document && inspection.pinnedSha && inspection.sourceRoot) {
       sharedSource = {
         sourceRoot: inspection.sourceRoot,
@@ -439,7 +450,7 @@ export const inspectCommittedMemoryProjection = (
         nativeDoc,
         inspection,
       )
-      diagnostics.push(...mergeDiags)
+      sharedDiagnostics.push(...mergeDiags)
 
       if (nativeDocIndex !== -1) {
         globalSystem = globalSystem.map((d, idx) => (idx === nativeDocIndex ? mergedDoc : d))
@@ -463,7 +474,9 @@ export const inspectCommittedMemoryProjection = (
     external,
     ...(discoveryDirectories.length > 0 ? { discoveryDirectories } : {}),
     ...(directoriesTruncated ? { directoriesTruncated } : {}),
-    diagnostics,
+    diagnostics: [...nativeDiagnostics, ...sharedDiagnostics],
+    nativeDiagnostics,
+    sharedDiagnostics,
     legacyPaths,
     layeredPaths,
     sharedSource,
@@ -572,8 +585,22 @@ export const renderCommittedMemorySections = (
     )
   }
   if (projection.diagnostics.length > 0) {
+    const sharedSet = new Set(projection.sharedDiagnostics ?? [])
+    const nativeDiags =
+      projection.nativeDiagnostics !== undefined
+        ? projection.nativeDiagnostics
+        : projection.diagnostics.filter((diagnostic) => !sharedSet.has(diagnostic))
+    const extraNonShared = projection.diagnostics.filter((diagnostic) => !sharedSet.has(diagnostic))
+    const hasSharedMalformedFrontmatter = (projection.sharedDiagnostics ?? []).some((diagnostic) =>
+      diagnostic.includes('has malformed document frontmatter:'),
+    )
+    const hasMalformedCommittedFiles =
+      nativeDiags.length > 0 || extraNonShared.length > 0 || hasSharedMalformedFrontmatter
+    const malformedFooter = hasMalformedCommittedFiles
+      ? '\nMalformed committed files were excluded from active memory.'
+      : ''
     sections.push(
-      `### ⚠️ Layered Memory Diagnostics\n${projection.diagnostics.join('\n')}\nMalformed committed files were excluded from active memory.\n\n`,
+      `### ⚠️ Layered Memory Diagnostics\n${projection.diagnostics.join('\n')}${malformedFooter}\n\n`,
     )
   }
   return sections

@@ -2,9 +2,9 @@
 
 This reference documents all testing, verification, script runners, and daemon commands available in this codebase.
 
-**Latest published release:** `v1.25.1` (interactive and human-supervised)
+**Latest published release:** `v1.26.0` (interactive and human-supervised)
 
-**Current development state:** matches `v1.25.1`; no newer candidate is declared
+**Current development state:** matches `v1.26.0`; no newer candidate is declared
 
 ---
 

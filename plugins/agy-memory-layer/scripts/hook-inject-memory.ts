@@ -13,6 +13,7 @@ import {
   inspectCommittedWorkingHypothesis,
 } from './active-learning.ts'
 import { isDirectCliInvocation } from './cli-entrypoint.ts'
+import { readHookStdin, resolveHookWorkspacePath, writeHookOutputAndExit } from './hook-io.ts'
 import {
   inspectCommittedMemoryProjection,
   renderCommittedMemorySections,
@@ -23,6 +24,10 @@ import { resolveProjectSlug } from './workspace-identity.ts'
 
 export type PreInvocationPayload = {
   workspacePaths?: string[]
+  workspace_paths?: string[]
+  workspaceRoots?: string[]
+  workspace_roots?: string[]
+  cwd?: string
   conversationId?: string
   prompt?: string
   query?: string
@@ -214,10 +219,7 @@ export function generatePreInvocationContext(
     return { injectSteps: [] }
   }
 
-  const wsPath =
-    payload.workspacePaths && payload.workspacePaths.length > 0
-      ? payload.workspacePaths[0]
-      : process.cwd()
+  const wsPath = resolveHookWorkspacePath(payload, { fallbackCwd: process.cwd() }) ?? process.cwd()
 
   const memRoot =
     memoryRootOverride || process.env.AGY_MEMORY_DIR || path.join(os.homedir(), '.gemini', 'memory')
@@ -261,15 +263,12 @@ export function generatePreInvocationContext(
 
 // CLI Execution Handler
 if (isDirectCliInvocation(import.meta.url)) {
-  let stdinData = ''
-  process.stdin.setEncoding('utf-8')
-
-  process.stdin.on('data', (chunk) => {
-    stdinData += chunk
-  })
-
-  process.stdin.on('end', () => {
-    const output = generatePreInvocationContext(stdinData)
-    process.stdout.write(JSON.stringify(output))
-  })
+  void readHookStdin()
+    .then((stdinData) => {
+      const output = generatePreInvocationContext(stdinData)
+      writeHookOutputAndExit(JSON.stringify(output))
+    })
+    .catch(() => {
+      writeHookOutputAndExit(JSON.stringify({ injectSteps: [] }))
+    })
 }

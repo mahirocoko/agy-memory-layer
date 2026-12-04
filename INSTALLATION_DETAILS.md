@@ -73,7 +73,7 @@ cd agy-memory-layer
 - **สิ่งที่เกิดขึ้น**: ให้สิทธิ์ execute กับสคริปต์ทั้งหมดในโฟลเดอร์ `scripts/` เพื่อให้ Antigravity CLI สามารถเรียกใช้งาน Hook และ Palace Generator ได้
 
 ### Step 2: สร้างและตั้งค่า Git Memory Repository (`~/.gemini/memory/`)
-- **โฟลเดอร์เป้าหมาย**: `/Users/<username>/.gemini/memory/`
+- **โฟลเดอร์เป้าหมาย**: `~/.gemini/memory/` (หรือ `$HOME/.gemini/memory/`)
 - **สิ่งที่เกิดขึ้น**:
   1. สร้างโครง `system/`, `reference/`, `projects/` และ `archives/`
   2. ตรวจสอบว่ามี `.git/` อยู่หรือไม่ ถ้ายังไม่มีจะสั่ง:
@@ -96,16 +96,16 @@ cd agy-memory-layer
 legacy fallback ต่อได้ การย้ายไป layered memory ต้องผ่านแผน migration ที่มี
 receipt ครบและได้รับอนุมัติก่อนเท่านั้น
 
-### Step 3: ทำการเชื่อมโยง Plugin เข้ากับ Antigravity CLI (Symlink)
-- **โฟลเดอร์เป้าหมาย**: `~/.gemini/antigravity-cli/plugins/`
+### Step 3: ทำการเชื่อมโยง Plugin เข้ากับ Antigravity CLI และ ACP Profiles (Symlink)
+- **โฟลเดอร์เป้าหมาย**: `~/.gemini/antigravity-cli/plugins/` และ `~/.t3/userdata/providers/antigravity/*/config/plugins/` (รวมถึง `~/.gemini/config/plugins/` หรือ `$GEMINI_HOME/config/plugins/` เมื่ออยู่ภายใน `$HOME`)
 - **สิ่งที่เกิดขึ้น**:
-  1. สร้างโฟลเดอร์ `~/.gemini/antigravity-cli/plugins/` หากยังไม่มี
+  1. สร้างโฟลเดอร์ `~/.gemini/antigravity-cli/plugins/` และโฟลเดอร์ `config/plugins/` ของแต่ละ Antigravity ACP profile ที่เป็นโฟลเดอร์จริง (ข้าม symlink profile และข้าม path นอก `$HOME` เสมอ)
   2. ลบเฉพาะ symlink เก่าที่ปลายทางมี manifest ยืนยันว่าเป็น `agy-memory-layer` ถ้าเป็น path หรือ symlink ของระบบอื่น script จะหยุดทันที
-  3. สร้าง Symbolic Link จาก Source โฟลเดอร์ไปยังระบบของ Antigravity CLI:
+  3. สร้าง Symbolic Link จาก Source โฟลเดอร์ไปยังระบบของ Antigravity CLI และ ACP profiles:
      ```bash
      ln -sf "/path/to/plugins/agy-memory-layer" "~/.gemini/antigravity-cli/plugins/agy-memory-layer"
      ```
-  *ผลลัพธ์: ทำให้ Antigravity CLI ค้นพบ Plugin นี้ในฐานะ Global Plugin โดยอัตโนมัติ ไม่ว่าจะเปิดทำงานในโฟลเดอร์ไหน*
+  *ผลลัพธ์: ทำให้ทั้ง Antigravity CLI และ Antigravity ACP profile ค้นพบ Plugin นี้โดยอัตโนมัติ ไม่ว่าจะเปิดทำงานในโฟลเดอร์ไหน*
 
 ### Step 4: ทดสอบความถูกต้องของ Hook Scripts (Sanity Check)
 - **สิ่งที่เกิดขึ้น**:
@@ -170,7 +170,7 @@ path, base revision และ commit เฉพาะไฟล์ของงา�
 ```bash
 ./plugins/agy-memory-layer/scripts/uninstall.sh
 ```
-- **สิ่งที่ถูกลบ**: ลบ symlink ที่ยืนยัน ownership แล้วจากทั้ง `~/.gemini/antigravity-cli/plugins/agy-memory-layer` และ `~/.gemini/config/plugins/agy-memory-layer`
+- **สิ่งที่ถูกลบ**: ลบ symlink ที่ยืนยัน ownership แล้วจากทั้ง `~/.gemini/antigravity-cli/plugins/agy-memory-layer`, `~/.gemini/config/plugins/agy-memory-layer`, และ `~/.t3/userdata/providers/antigravity/*/config/plugins/agy-memory-layer` (โดยไม่ตาม symlink profile)
 - **สิ่งที่ยังอยู่**: ข้อมูล Memory ใน `~/.gemini/memory/` **จะยังอยู่ครบทั้งหมด** (หากลงใหม่ในอนาคต ความรู้เดิมจะไม่หาย)
 
 ### 2. แบบล้างหมดจด (Complete Purge)

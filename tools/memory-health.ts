@@ -10,6 +10,10 @@ import {
   activeMemoryPayload,
   generatePreInvocationContext,
 } from '../plugins/agy-memory-layer/scripts/hook-inject-memory.ts'
+import {
+  auditRuleFiles,
+  type RuleFileAuditEntry,
+} from '../plugins/agy-memory-layer/scripts/hook-io.ts'
 import { inspectCommittedMemoryProjection } from '../plugins/agy-memory-layer/scripts/layered-memory.ts'
 import { getMemoryRepositoryStatus } from '../plugins/agy-memory-layer/scripts/memory-repository.ts'
 import { resolveProjectSlug } from '../plugins/agy-memory-layer/scripts/workspace-identity.ts'
@@ -33,9 +37,13 @@ export type MemoryHealthReport = {
   memoryRoot: string
   repositoryState: string
   budgetTokens: number
+  pluginRuleBytes: number
+  ruleLimitBytes: number
+  oversizedRuleFiles: RuleFileAuditEntry[]
   trackedTransientPaths: string[]
   workspaces: WorkspaceHealth[]
   issues: string[]
+  advisoryWarnings: string[]
   healthy: boolean
 }
 
@@ -103,6 +111,7 @@ export const inspectMemoryHealth = (
   })
 
   const issues: string[] = []
+  const advisoryWarnings: string[] = []
   if (repositoryStatus.state !== 'clean') {
     issues.push(`MemFS repository is ${repositoryStatus.state}.`)
   }
@@ -125,8 +134,36 @@ export const inspectMemoryHealth = (
       issues.push(`Working hypothesis conflict (${workspace.projectSlug}): ${diagnostic}`)
     }
     const memoryProjection = inspectCommittedMemoryProjection(memoryRoot, workspace.projectSlug)
-    for (const diagnostic of memoryProjection.diagnostics) {
+    const nativeProjectionDiagnostics =
+      memoryProjection.mode === 'conflict'
+        ? memoryProjection.diagnostics
+        : (memoryProjection.nativeDiagnostics ?? memoryProjection.diagnostics)
+    const sharedProjectionDiagnostics =
+      memoryProjection.mode === 'conflict' ? [] : (memoryProjection.sharedDiagnostics ?? [])
+    for (const diagnostic of nativeProjectionDiagnostics) {
       issues.push(`Layered memory (${workspace.projectSlug}): ${diagnostic}`)
+    }
+    for (const diagnostic of sharedProjectionDiagnostics) {
+      advisoryWarnings.push(`Shared memory advisory (${workspace.projectSlug}): ${diagnostic}`)
+    }
+  }
+
+  const baseRuleAudit = auditRuleFiles()
+  const oversizedByPath = new Map<string, RuleFileAuditEntry>()
+  for (const entry of baseRuleAudit.oversizedRuleFiles) {
+    oversizedByPath.set(path.resolve(entry.path), entry)
+  }
+  for (const ws of workspacePaths) {
+    const wsRuleAudit = auditRuleFiles({ workspacePath: ws })
+    for (const entry of wsRuleAudit.oversizedRuleFiles) {
+      oversizedByPath.set(path.resolve(entry.path), entry)
+    }
+  }
+  for (const entry of baseRuleAudit.oversizedRuleFiles) {
+    if (entry.scope === 'plugin') {
+      issues.push(
+        `Plugin rule file exceeds ${baseRuleAudit.ruleLimitBytes} bytes: ${entry.path} (${entry.bytes})`,
+      )
     }
   }
 
@@ -134,9 +171,13 @@ export const inspectMemoryHealth = (
     memoryRoot,
     repositoryState: repositoryStatus.state,
     budgetTokens: ACTIVE_MEMORY_BUDGET_TOKENS,
+    pluginRuleBytes: baseRuleAudit.pluginRuleBytes,
+    ruleLimitBytes: baseRuleAudit.ruleLimitBytes,
+    oversizedRuleFiles: Array.from(oversizedByPath.values()),
     trackedTransientPaths,
     workspaces,
     issues,
+    advisoryWarnings,
     healthy: issues.length === 0,
   }
 }

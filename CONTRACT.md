@@ -1,10 +1,10 @@
 # Architecture & Runtime Contract: `agy-memory-layer`
 
-**Package version:** `1.25.1`
+**Package version:** `1.26.0`
 
 **Target:** Antigravity CLI (`agy`)
 
-**Release version:** `v1.25.1` for interactive, human-supervised use;
+**Release version:** `v1.26.0` for interactive, human-supervised use;
 GitHub Releases owns publication status. Native operation does
 not require Letta; the optional shared adapter accepts a validated distinct Git source.
 
@@ -623,13 +623,19 @@ See [`docs/agy-host-e2e-2026-08-20.md`](./docs/agy-host-e2e-2026-08-20.md).
 - **Bundled Stdio MCP Server**: Registers `plugins/agy-memory-layer/mcp_config.json` -> server `"agy-memory"` -> `scripts/mcp-server.sh` -> `scripts/memory-mcp-server.ts` with zero external runtime dependencies, exposing the 6 tools `agent_memory_read`, `agent_memory_edit`, `agent_memory_commit`, `agent_memory_manage` (actions: `status`, `doctor`, `palace`, `palace_export`, `history`, `init`, `migrate-v2`, `cleanup`, `remember`, `policy`), `agent_memory_reflect` (modes: `plan`, `apply`, `mark_reflected`), and `continuity_recall`.
 - **Offline Memory Palace Default**: `scripts/palace-server.sh` defaults to `scripts/palace-render.ts` (single-file offline Letta-grammar HTML written at `0600` under `~/.gemini/memory.state/viewers/`) and retains `--legacy` for `scripts/palace-generator.ts`.
 
+### 13. Runtime hardening and ACP/rule-cap boundaries (`v1.26.0`)
+
+- **Fail-Closed `PreToolUse` Input & Flush Exit Drain**: `readHookStdin()` supports strict size limits (`HOOK_PRE_TOOL_USE_STDIN_MAX_BYTES` = 16 MiB) with `HookStdinLimitError` mapping to `deny`, requires at least one existing usable workspace path before consulting cwd fallback, and `writeHookOutputAndExit()` / MCP stdio shutdown raise the failsafe exit delay from `150 ms` to `5,000 ms` with timer cleanup on drain.
+- **Deterministic Stdio MCP `initialize` & Frame Recovery**: `runMcpStdioServer()` reserves in-flight `initialize` counts synchronously on enqueue so pipelined or batched `[initialize, tools/call]` messages never emit `roots/list` before the `initialize` response or stall `Promise.all`, while oversized chunked `Content-Length` payloads drain completely before resuming the next frame.
+- **Separated Diagnostics, Recall Isolation & Symlink-Safe ACP Sync**: `inspectCommittedMemoryProjection()` separates `nativeDiagnostics` from `sharedDiagnostics` so `runDoctor()` and `tools/memory-health.ts` (`inspectMemoryHealth()`) fail on native issues while keeping shared-source advisories non-fatal and gating the malformed-files footer explicitly; `auditRuleFiles()` aggregates all `rules/*.md` files when checking `pluginRuleExceedsCap`; `resolveBrainDirs(homeDir)` ignores `AGY_BRAIN_DIR`/`ANTIGRAVITY_CLI_DATA_DIR` overrides when an explicit home is supplied; recall extraction unwraps nested `<USER_REQUEST>`/`<user_request>` wrappers cleanly with surrogate-safe snippet slicing; and installer scripts skip symlinked ACP profile directories.
+
 ## Current release readiness boundary
 
 The retained pre-release readiness owner is
 [`docs/agy-main-phase4b-readiness-2026-09-13.md`](./docs/agy-main-phase4b-readiness-2026-09-13.md),
 with bounded retained evidence under
 [`docs/evidence/agy-main-phase4b-canary-2026-09-13/`](./docs/evidence/agy-main-phase4b-canary-2026-09-13/README.md).
-The strongest supported verdict is an interactive, human-supervised `v1.25.1`
+The strongest supported verdict is an interactive, human-supervised `v1.26.0`
 release, not an unsupervised safety-trusted main. The retained `v1.20.0`
 readiness packet still owns the original supervision evidence. Herdr may report
 `done` while its pane still awaits permission, and the reviewer model may not
@@ -664,7 +670,7 @@ observe that permission UI; interactive pane supervision remains required.
 6. An automated release workflow remains deferred. Releases use the existing
    manual tag/GitHub Release path only after source, host, and human gates pass;
    current release evidence lives in
-   [`docs/releases/v1.25.1.md`](./docs/releases/v1.25.1.md).
+   [`docs/releases/v1.26.0.md`](./docs/releases/v1.26.0.md).
 
 ## Distribution
 

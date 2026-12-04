@@ -20,6 +20,11 @@ const createTestEnvironment = (): TestEnvironment => {
 
   process.env.HOME = homeDir
   process.env.USERPROFILE = homeDir
+  delete process.env.GEMINI_HOME
+  delete process.env.PLUGIN_ROOT
+  delete process.env.AGY_PLUGIN_ROOT
+  delete process.env.ANTIGRAVITY_CLI_DATA_DIR
+  delete process.env.AGY_BRAIN_DIR
   process.env.AGY_MEMORY_DIR = memoryRoot
   process.env.MEMORY_ROOT = memoryRoot
   process.env.AGY_MEMORY_STATE_DIR = stateRoot

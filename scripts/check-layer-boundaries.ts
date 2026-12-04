@@ -121,6 +121,27 @@ export function checkLayerBoundaries(): CheckBoundariesResult {
     }
   }
 
+  // 4. Antigravity 24,000-byte per-file rule cap across plugins/agy-memory-layer/rules/*.md
+  const pluginRulesDir = path.join(PLUGINS_DIR, 'rules')
+  if (fs.existsSync(pluginRulesDir)) {
+    const ruleEntries = fs.readdirSync(pluginRulesDir, { withFileTypes: true })
+    for (const entry of ruleEntries) {
+      if (!entry.isFile() || !entry.name.endsWith('.md')) continue
+      const ruleFilePath = path.join(pluginRulesDir, entry.name)
+      const relRulePath = path.relative(ROOT_DIR, ruleFilePath)
+      const content = fs.readFileSync(ruleFilePath, 'utf-8')
+      const bytes = Buffer.byteLength(content, 'utf-8')
+      if (bytes > 24_000) {
+        violations.push({
+          file: relRulePath,
+          line: 1,
+          rule: 'antigravity-rule-file-cap',
+          message: `Rule file exceeds Antigravity 24,000-byte per-file cap (${bytes} B > 24,000 B).`,
+        })
+      }
+    }
+  }
+
   return {
     totalFilesChecked: totalFiles,
     violations,
